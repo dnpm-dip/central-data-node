@@ -347,23 +347,23 @@ with BatchingUtil
   : Future[Seq[Code[Site]]] = {
     Future.traverse(config.sites.keys.toSeq) { site =>
       dipConnector.getApiVersion(site)
+        .recover { case t => t.getMessage.asLeft[String] }
         .map {
-          case Right(v) if isSiteApiVersionSupported(v) =>
-            availabilityBuffer.add(ResponsivityReport(site, Responsivity.success, Instant.now(clock), Some(v)))
-            Some(site)
           case Right(v) =>
             availabilityBuffer.add(ResponsivityReport(site, Responsivity.success, Instant.now(clock), Some(v)))
-            None
-          case Left(_) =>
+            Option.when(isSiteApiVersionSupported(v))(site).asRight
+          case Left(err) =>
+            log.debug(s"Site $site unreachable: $err")
             availabilityBuffer.add(ResponsivityReport(site, Responsivity.failure, Instant.now(clock)))
-            None
+            site.asLeft
         }
-        .recover {
-          case _ =>
-            availabilityBuffer.add(ResponsivityReport(site, Responsivity.failure, Instant.now(clock)))
-            None
-        }
-    }.map(_.flatten)
+    }.map { results =>
+      val unreachable = results.collect { case Left(site) => site }
+      if (unreachable.nonEmpty)
+        log.warn(s"Skipping ${unreachable.size} unreachable DIP site(s): " +
+          unreachable.map(_.value).sorted.mkString(", "))
+      results.collect { case Right(Some(site)) => site }
+    }
   }
 
   /**
@@ -399,14 +399,14 @@ with BatchingUtil
                   pollingQueue.saveIfAbsent(reports)
 
                 case Success(Left(err)) =>
-                  log.error(s"Problem polling $useCase SubmissionReports of " +
+                  log.warn(s"Problem polling $useCase SubmissionReports of " +
                     s"site $site: $err")
                   availabilityBuffer.add(ResponsivityReport(site, Responsivity.failure, Instant.now(clock)))
               }
               // Recover lest the Future traversal be "short-circuited" into a failed Future
               .recover {
                 case t =>
-                  log.error(s"Error(s) occurred polling $useCase " +
+                  log.warn(s"Error(s) occurred polling $useCase " +
                     s"SubmissionReports of $site", t)
                   availabilityBuffer.add(ResponsivityReport(site, Responsivity.failure, Instant.now(clock)))
                   t.getMessage.asLeft
@@ -489,36 +489,26 @@ with BatchingUtil
         .filter(report => validSites.contains(report.site.code)),
       nSimultaneousSubmissionConfirmations
     )(
-      report => (dipConnector.confirmSubmitted(report).map {
-        case Right(_) =>
-          val asConfirmed = report.copy(status = Status.ConfirmedToSource)
-          pollingQueue.replace(asConfirmed).map(_ => asConfirmed)
-          //pollingQueue.removeFromQueue(report).map(_ => report)
+      report => dipConnector.confirmSubmitted(report)
+        // Recover lest the Future traversal be "short-circuited" into a failed Future
+        .recover { case t => t.getMessage.asLeft[Report] }
+        .map {
+          case Right(_) =>
+            val asConfirmed = report.copy(status = Status.ConfirmedToSource)
+            pollingQueue.replace(asConfirmed) match {
+              case Right(_) =>
+                log.debug(s"Submission confirmed: Site ${report.site.code}, TAN ${report.id}")
+                asConfirmed.asRight
+              case Left(err) =>
+                log.error(s"Problem storing confirmed status: Site ${report.site.code}, TAN ${report.id} - $err")
+                err.asLeft
+            }
 
-        case Left(msg) =>
-          (s"Problem confirming submission: Site ${report.site.code}, " +
-            s"TAN ${report.id} - $msg").asLeft[Report]
-      }: Future[Either[String, Report]])
-      .andThen {
-        case Success(Right(_)) =>
-          log.debug(s"Submission confirmed: Site ${report.site.code}, " +
-            s"TAN ${report.id}")
-
-        //Logs either the error message from the submission confirmation request
-        // or from queue removal
-        case Success(Left(msg)) =>
-          availabilityBuffer.add(ResponsivityReport(report.site.code, Responsivity.failure, Instant.now(clock)))
-          log.error(msg)
-      }
-      // Recover lest the Future traversal be "short-circuited" into a failed Future
-      .recover {
-        case t =>
-          log.error(s"Problem confirming submission: Site ${report.site.code}, " +
-            s"TAN ${report.id} - ${t.getMessage}")
-          availabilityBuffer.add(ResponsivityReport(report.site.code, Responsivity.failure, Instant.now(clock)))
-          t.getMessage.asLeft[Report]
-      }
-
+          case Left(msg) =>
+            log.warn(s"Problem confirming submission: Site ${report.site.code}, TAN ${report.id} - $msg")
+            availabilityBuffer.add(ResponsivityReport(report.site.code, Responsivity.failure, Instant.now(clock)))
+            msg.asLeft
+        }
     )
 
   /**
@@ -545,14 +535,18 @@ with BatchingUtil
               pollingQueue.replace(asBackedUp).map(_ => asBackedUp)
 
             case Left(storeError) =>
-              (s"Problem storing submission for backup: Site ${report.site.code}, " +
-                s"TAN ${report.id} - $storeError").asLeft[Report]
+              val msg = s"Problem storing submission for backup: Site ${report.site.code}, " +
+                s"TAN ${report.id} - $storeError"
+              log.error(msg)
+              msg.asLeft[Report]
           }
 
         case Left(downloadError) =>
           availabilityBuffer.add(ResponsivityReport(report.site.code, Responsivity.failure, Instant.now(clock)))
-          (s"Problem downloading submission for backup: Site ${report.site.code}, " +
-            s"TAN ${report.id} - $downloadError").asLeft[Report]
+          val msg = s"Problem downloading submission for backup: Site ${report.site.code}, " +
+            s"TAN ${report.id} - $downloadError"
+          log.warn(msg)
+          msg.asLeft[Report]
       }
     )
   }
@@ -571,8 +565,10 @@ with BatchingUtil
           pollingQueue.replace(asBackedUp).map(_ => asBackedUp:Report)
 
         case Left(storeError) =>
-          (s"Problem storing report for backup: Site ${report.site.code}, " +
-            s"TAN ${report.id} - $storeError").asLeft[Report]
+          val msg = s"Problem storing report for backup: Site ${report.site.code}, " +
+            s"TAN ${report.id} - $storeError"
+          log.error(msg)
+          msg.asLeft[Report]
       }
 
     )
@@ -588,8 +584,12 @@ with BatchingUtil
 
     pollingQueue.entries(_.status == Status.ConfirmedToSource)
       .foreach(report =>
-        persistence.backupForQuarterReport(report)
-          .foreach(_ => pollingQueue.removeFromQueue(report))
+        persistence.backupForQuarterReport(report) match {
+          case Right(_) => pollingQueue.removeFromQueue(report)
+          case Left(storeError) =>
+            log.error(s"Problem storing report for quarter report: Site ${report.site.code}, " +
+              s"TAN ${report.id} - $storeError")
+        }
     )
   }
 
@@ -650,12 +650,12 @@ with BatchingUtil
         }
           .andThen {
             case Success(Left(err)) =>
-              log.error(s"Problem polling $useCase DeletionEvents of site $site: $err")
+              log.warn(s"Problem polling $useCase DeletionEvents of site $site: $err")
               availabilityBuffer.add(ResponsivityReport(site, Responsivity.failure, Instant.now(clock)))
           }
           .recover {
             case t =>
-              log.error(s"Error(s) occurred polling $useCase DeletionEvents of site $site", t)
+              log.warn(s"Error(s) occurred polling $useCase DeletionEvents of site $site", t)
               availabilityBuffer.add(ResponsivityReport(site, Responsivity.failure, Instant.now(clock)))
               t.getMessage.asLeft
           }

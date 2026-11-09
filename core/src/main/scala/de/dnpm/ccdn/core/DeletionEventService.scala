@@ -79,7 +79,7 @@ extends Logging
     dipConnector.deletionEvents(site,useCase,since)
       .map {
         case Left(err) =>
-          log.error(s"Problem querying $useCase DeletionEvents of site $site: $err")
+          log.warn(s"Problem querying $useCase DeletionEvents of site $site: $err")
           err.asLeft
 
         case Right(events) =>
