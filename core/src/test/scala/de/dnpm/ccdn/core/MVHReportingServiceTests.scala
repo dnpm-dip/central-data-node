@@ -57,12 +57,12 @@ final class MVHReportingServiceTests extends AsyncFlatSpec
 
       responseLog <- Future.successful(new ConcurrentLinkedQueue[ResponsivityReport])
       validSites <- service.getApiCompatibleDipSites(responseLog)
-      _ <- if (service.pollingQueue.exists(_.status == Status.SubmittedToBfarm)) service.confirmReportsToSource(responseLog) else Future.unit
+      _ <- if (service.pollingQueue.exists(_.status == Status.SubmittedToBfarm)) service.confirmReportsToSource(validSites,responseLog) else Future.unit
       _ <- service.pollReports(validSites,responseLog)
       _ <- service.backupSubmissions(validSites,responseLog)
       _ = service.backupReports()
       _ <- service.uploadReportsToBfarm
-      _ <- service.confirmReportsToSource(responseLog)
+      _ <- service.confirmReportsToSource(validSites,responseLog)
       _ = service.flushReportQueue()
       _ <- service.syncDeletions(validSites,responseLog)
 
@@ -292,7 +292,7 @@ final class MVHReportingServiceTests extends AsyncFlatSpec
 
       _ <- service.uploadReportsToBfarm
 
-      _ <- service.confirmReportsToSource(new ConcurrentLinkedQueue())
+      _ <- service.confirmReportsToSource(sites, new ConcurrentLinkedQueue())
 
     } yield{
 
@@ -448,6 +448,49 @@ final class MVHReportingServiceTests extends AsyncFlatSpec
       // Without a backup, the report must neither be submitted to BfArM nor confirmed
       stepsOf(failing) mustBe empty
       queue.entries(_ => true).map(r => r.id -> r.status) must contain only (failing.id -> Status.Unsubmitted)
+    }
+  }
+
+  it must "only confirm reports of sites that passed the availability check" in {
+    val availableSite   = sites.head
+    val unavailableSite = sites(1)
+    val confirmed = new ConcurrentLinkedQueue[String]
+
+    def report(tan: String, site: Code[Site]) =
+      Report(
+        Id[TransferTAN](tan),
+        LocalDateTime.of(2026, 7, 1, 12, 0),
+        Id[Patient]("42"),
+        None,
+        Status.SubmittedToBfarm,
+        Coding[Site](site.value),
+        UseCase.MTB,
+        Type.Initial,
+        None, None, None,
+        HealthInsurance.Type.GKV,
+        None, None, None
+      )
+    val ofAvailable   = report("available", availableSite)
+    val ofUnavailable = report("unavailable", unavailableSite)
+
+    val connector = new FakeDIPConnector {
+      override def confirmSubmitted(report: Report)(implicit ec: ExecutionContext)
+      : Future[Either[String, Report]] = {
+        confirmed.add(report.id.value)
+        Future.successful(Right(report))
+      }
+    }
+
+    val queue = FakeReportRepository()
+    queue.saveIfAbsent(Seq(ofAvailable, ofUnavailable))
+    val testService = new MVHReportingService(
+      Config.instance, queue, connector, fakeBfarmConnector, new FakeLongTermStore, new FakeEncryptor
+    )
+
+    testService.confirmReportsToSource(Seq(availableSite), new ConcurrentLinkedQueue()).map { _ =>
+      confirmed.asScala.toList mustBe List(ofAvailable.id.value)
+      // The unconfirmed report must remain in the queue, to be confirmed in a later cycle
+      queue.entries(_.status == Status.SubmittedToBfarm).map(_.id) must contain only ofUnavailable.id
     }
   }
 

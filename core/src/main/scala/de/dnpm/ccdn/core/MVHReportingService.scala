@@ -239,7 +239,10 @@ with BatchingUtil
       validSites <- getApiCompatibleDipSites(responseLog)
       // Start by draining confirmations remaining in the report queue (in case the
       // service had been interrupted), in order to avoid polling them again
-      _ <- if (pollingQueue.exists(_.status == Status.SubmittedToBfarm)) confirmReportsToSource(responseLog) else Future.unit
+      _ <- if (pollingQueue.exists(_.status == Status.SubmittedToBfarm))
+              confirmReportsToSource(validSites,responseLog)
+           else
+              Future.unit
       _ <- pollReports(validSites,responseLog)
       // Back up before submitting to BfArM and confirming to the source DIP node,
       // which may delete the submission once it has been confirmed
@@ -247,7 +250,7 @@ with BatchingUtil
       _ = backupReports(persistence)
       _ <- uploadReportsToBfarm
       //TODO sicherstellen, dass das alles hier auch dann funktioniert, wenn der zKDK wieder auf multiUsecase gestellt wird. Der Usecase sollte zum sitecode immer mitgegeben werden.
-      _ <- confirmReportsToSource(responseLog)
+      _ <- confirmReportsToSource(validSites,responseLog)
       _ = flushReportQueue(persistence)
     } yield {
       persistence.writeSiteAvailabilityReports(
@@ -469,11 +472,18 @@ with BatchingUtil
    * which only handles up to 200 sockets simultaneously by default, explicit
    * batching is applied to avoid deadlock in case more than 200
    * SubmissionReports were processed in parallel here.
+   *
+   * Only reports of `validSites` are confirmed, so that sites which failed the
+   * availability check in [[getApiCompatibleDipSites]] are not flooded with requests.
+   * The other reports remain in status [[Status.SubmittedToBfarm]] and are
+   * confirmed in a later cycle.
    */
-  private[core] def confirmReportsToSource(availabilityBuffer:ConcurrentLinkedQueue[ResponsivityReport])
+  private[core] def confirmReportsToSource(validSites: Seq[Code[Site]],
+                                           availabilityBuffer:ConcurrentLinkedQueue[ResponsivityReport])
   :Future[Seq[Either[String,Report]]] =
     batchTraverse[Report, Seq, Future, Either[String, Report]](
-      pollingQueue.entries(_.status == Status.SubmittedToBfarm),
+      pollingQueue.entries(_.status == Status.SubmittedToBfarm)
+        .filter(report => validSites.contains(report.site.code)),
       nSimultaneousSubmissionConfirmations
     )(
       report => (dipConnector.confirmSubmitted(report).map {
