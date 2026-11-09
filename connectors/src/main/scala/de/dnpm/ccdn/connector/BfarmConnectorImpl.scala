@@ -169,6 +169,7 @@ with Logging
         case Failure(t) =>
           log.error("Failed to get BfArM API token",t)
       }
+      .transform(identity, new bfarm.BfarmUnavailableException("Failed to get BfArM API token", _))
   }
 
   /**
@@ -191,6 +192,17 @@ with Logging
   }
 
   /**
+   * @return whether `t` or one of its causes is a request or connect timeout of the HTTP client
+   */
+  private def isTimeout(t: Throwable): Boolean =
+    t match {
+      case _: java.util.concurrent.TimeoutException
+         | _: java.net.SocketTimeoutException
+         | _: play.shaded.ahc.io.netty.channel.ConnectTimeoutException => true
+      case _ => t.getCause != null && (t.getCause ne t) && isTimeout(t.getCause)
+    }
+
+  /**
    * Makes a postrequest to BfArM, sending the serialization of the given report
    * @return an eventually successful [[Future]] containing [[Unit]] if
    *         the upload worked, or a successful [[Future]] containing an error
@@ -206,7 +218,10 @@ with Logging
 
       _ = log.debug(s"Uploading SubmissionReport ${report.SubmittedCase.tan}")
 
-      resp <- req.post(Json.toJson(report))
+      resp <- req.post(Json.toJson(report)).transform(
+                identity,
+                t => if (isTimeout(t)) new bfarm.BfarmUnavailableException("Upload to BfArM timed out", t) else t
+              )
 
       result <- resp.status match {
         case 200 => Future.successful(().asRight)

@@ -61,7 +61,7 @@ final class MVHReportingServiceTests extends AsyncFlatSpec
       _ <- service.pollReports(validSites,responseLog)
       _ <- service.backupSubmissions(validSites,responseLog)
       _ = service.backupReports()
-      _ <- service.uploadReportsToBfarm
+      _ <- service.uploadReportsToBfarm()
       _ <- service.confirmReportsToSource(validSites,responseLog)
       _ = service.flushReportQueue()
       _ <- service.syncDeletions(validSites,responseLog)
@@ -290,7 +290,7 @@ final class MVHReportingServiceTests extends AsyncFlatSpec
 
       _ <- service.pollReports(sites, new ConcurrentLinkedQueue())
 
-      _ <- service.uploadReportsToBfarm
+      _ <- service.uploadReportsToBfarm()
 
       _ <- service.confirmReportsToSource(sites, new ConcurrentLinkedQueue())
 
@@ -491,6 +491,44 @@ final class MVHReportingServiceTests extends AsyncFlatSpec
       confirmed.asScala.toList mustBe List(ofAvailable.id.value)
       // The unconfirmed report must remain in the queue, to be confirmed in a later cycle
       queue.entries(_.status == Status.SubmittedToBfarm).map(_.id) must contain only ofUnavailable.id
+    }
+  }
+
+  it must "defer the remaining uploads to BfArM once BfArM is unavailable" in {
+    def report(tan: String) =
+      Report(
+        Id[TransferTAN](tan),
+        LocalDateTime.of(2026, 7, 1, 12, 0),
+        Id[Patient]("42"),
+        None,
+        Status.ReportBackedup,
+        Coding[Site](sites.head.value),
+        UseCase.MTB,
+        Type.Initial,
+        None, None, None,
+        HealthInsurance.Type.GKV,
+        Some(Map(Consent.Category.ModelProject -> true)),
+        None, None
+      )
+
+    // The first upload is rejected, the second finds BfArM unavailable
+    val nUploadAttempts = new AtomicInteger(0)
+    val connector = new FakeBfarmConnector {
+      override def upload(report: bfarm.SubmissionReport)(implicit ec: ExecutionContext)
+      : Future[Either[String, Unit]] =
+        if (nUploadAttempts.incrementAndGet() == 1) Future.successful(Left("rejected"))
+        else Future.failed(new bfarm.BfarmUnavailableException("simulated", new Exception("timeout")))
+    }
+
+    val queue = FakeReportRepository()
+    queue.saveIfAbsent((1 to 5).map(i => report(s"tan-$i")))
+    val testService = new MVHReportingService(
+      Config.instance, queue, fakeDipConnector, connector, new FakeLongTermStore, new FakeEncryptor
+    )
+
+    testService.uploadReportsToBfarm().map { _ =>
+      nUploadAttempts.get mustBe 2
+      queue.entries(_.status == Status.ReportBackedup).size mustBe 5
     }
   }
 

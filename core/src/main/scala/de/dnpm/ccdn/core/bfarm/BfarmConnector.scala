@@ -23,6 +23,13 @@ trait BfarmConnectorOps[F[_],Env,Err]
 
 trait BfarmConnector extends BfarmConnectorOps[Future,ExecutionContext,String]
 
+/**
+ * Signals that BfArM is unavailable, i.e. the authentication token could not
+ * be obtained or the upload request timed out
+ */
+final class BfarmUnavailableException(msg: String, cause: Throwable)
+  extends Exception(s"$msg: ${cause.getMessage}", cause)
+
 trait BfarmConnectorProvider extends SPI[BfarmConnector]
 
 object BfarmConnector extends SPILoader[BfarmConnectorProvider]

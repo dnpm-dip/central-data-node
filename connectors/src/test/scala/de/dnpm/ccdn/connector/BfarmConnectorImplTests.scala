@@ -81,7 +81,8 @@ class BfarmConnectorImplTests extends AsyncFlatSpec
 
   implicit val format: Writes[Token] = Json.writes[Token]
 
-  private class TestFixture(tokenExpiration:Int,tokenFetchSucceeds:Boolean, uploadSucceeds:Boolean = true) {
+  private class TestFixture(tokenExpiration:Int,tokenFetchSucceeds:Boolean, uploadSucceeds:Boolean = true,
+                            uploadFailure:Option[Throwable] = None) {
     val tokenFetchCounter = new AtomicInteger(0)
     val mockHttpClient:StandaloneWSClient = stub[StandaloneWSClient]
 
@@ -114,7 +115,7 @@ class BfarmConnectorImplTests extends AsyncFlatSpec
     (mockUploadRequest.withHttpHeaders _).when(*).returns(mockUploadRequest)
     (mockUploadRequest.withRequestTimeout _).when(*).returns(mockUploadRequest)
     (mockUploadRequest.post(_:Map[String,Seq[String]])(_:BodyWritable[Map[String,Seq[String]]]))
-      .when(*,*).returns(Future.successful(mockUploadResponse))
+      .when(*,*).returns(uploadFailure.map(Future.failed).getOrElse(Future.successful(mockUploadResponse)))
     (() => mockUploadResponse.status).when().returns(
       if (uploadSucceeds) 200 else 420) //420 as failure response code for testing purposes
 
@@ -174,13 +175,13 @@ class BfarmConnectorImplTests extends AsyncFlatSpec
       _                   <- (assertResult(0, "Tokenfetchcounter should be initialized to zero before test")
                               (fixture.tokenFetchCounter.get()))
       firstUploadAttempt  <- fixture.toTest.upload(makeFakeReport).recover[Either[String,Unit]](
-                                {case _:CustomTestException => Left(exceptionMsg1)})
+                                {case _:bfarm.BfarmUnavailableException => Left(exceptionMsg1)})
       _                   <- (assertResult(1, "Tokenfetch appearantly did not happen. It might be that the token" +
                               " clearing which formally happens asynchronously might not have executed. Mocking would" +
                               " need to be changed if should happen and be a problem.")
                               (fixture.tokenFetchCounter.get()))
       secondUploadAttempt <- fixture.toTest.upload(makeFakeReport).recover[Either[String,Unit]](
-                                {case _:CustomTestException => Left(exceptionMsg2)})
+                                {case _:bfarm.BfarmUnavailableException => Left(exceptionMsg2)})
       _                   <- assertResult(2)(fixture.tokenFetchCounter.get())
     } yield {
       assert(firstUploadAttempt.isLeft,"If not left, the upload passed, which it shouldn't have")
@@ -192,7 +193,23 @@ class BfarmConnectorImplTests extends AsyncFlatSpec
 
   it must "fail the upload when the fetch of the token fails" in {
     val fixture = new TestFixture(LongTokenLifetime,false)
-    recoverToSucceededIf[CustomTestException] {
+    recoverToSucceededIf[bfarm.BfarmUnavailableException] {
+      fixture.toTest.upload(makeFakeReport)
+    }
+  }
+
+  it must "signal a timeout of the upload request as BfarmUnavailableException" in {
+    val fixture = new TestFixture(LongTokenLifetime,true,
+      uploadFailure = Some(new java.util.concurrent.TimeoutException("Request timeout")))
+    recoverToSucceededIf[bfarm.BfarmUnavailableException] {
+      fixture.toTest.upload(makeFakeReport)
+    }
+  }
+
+  it must "not signal other failures of the upload request as BfarmUnavailableException" in {
+    val fixture = new TestFixture(LongTokenLifetime,true,
+      uploadFailure = Some(new java.net.ConnectException("Connection refused")))
+    recoverToSucceededIf[java.net.ConnectException] {
       fixture.toTest.upload(makeFakeReport)
     }
   }

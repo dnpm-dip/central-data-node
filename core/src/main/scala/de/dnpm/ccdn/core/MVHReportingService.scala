@@ -3,7 +3,7 @@ package de.dnpm.ccdn.core
 
 import cats.syntax.either._
 import cats.syntax.traverse._
-import de.dnpm.ccdn.core.bfarm.BfarmConnector
+import de.dnpm.ccdn.core.bfarm.{BfarmConnector, BfarmUnavailableException}
 import de.dnpm.ccdn.core.dip.Report.{Filter, Status}
 import de.dnpm.ccdn.core.dip.{DipConnector, Report}
 import de.dnpm.dip.coding.{Code, Coding}
@@ -17,7 +17,7 @@ import java.util.concurrent.{ConcurrentLinkedQueue, Executors, ScheduledExecutor
 import scala.concurrent.duration.Duration
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.CollectionHasAsScala
-import scala.util.Success
+import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
 import play.api.libs.json.Json
 
@@ -248,7 +248,7 @@ with BatchingUtil
       // which may delete the submission once it has been confirmed
       _ <- backupSubmissions(validSites,responseLog,persistence)
       _ = backupReports(persistence)
-      _ <- uploadReportsToBfarm
+      _ <- uploadReportsToBfarm()
       //TODO sicherstellen, dass das alles hier auch dann funktioniert, wenn der zKDK wieder auf multiUsecase gestellt wird. Der Usecase sollte zum sitecode immer mitgegeben werden.
       _ <- confirmReportsToSource(validSites,responseLog)
       _ = flushReportQueue(persistence)
@@ -422,38 +422,41 @@ with BatchingUtil
    * that are ready for submission, i.e. in status [[Status.ReportBackedup]], or
    * in status [[Status.Unsubmitted]] if no backup is required (no MVH consent).
    * After this upload their status is changed to [[Status.SubmittedToBfarm]]
+   *
+   * Uploads are made sequentially. Once BfArM is unavailable ([[BfarmUnavailableException]]),
+   * the remaining reports keep their status and are uploaded in a later cycle.
+   *
+   * @param reports the reports still to upload in this cycle, all ready ones by default
    */
-  private[core] def uploadReportsToBfarm: Future[Seq[Either[String,Unit]]] = {
+  private[core] def uploadReportsToBfarm(
+    reports: List[Report] =
+      pollingQueue.entries(
+        report => report.status == Status.ReportBackedup ||
+          (report.status == Status.Unsubmitted && !report.hasMvhConsent)
+      ).toList
+  ): Future[Unit] =
+    reports match {
+      case Nil => Future.unit
+      case report :: rest =>
+        bfarmConnector.upload(BfarmReport(report)).transformWith {
+          case Success(Right(_)) =>
+            log.info(s"SubmissionReport Uploaded: Site ${report.site.code}, TAN ${report.id}")
+            pollingQueue.replace(report.copy(status = Status.SubmittedToBfarm))
+            uploadReportsToBfarm(rest)
 
-    log.info("Uploading SubmissionReports...")
+          case Success(Left(msg)) =>
+            log.error(s"Problem uploading SubmissionReport: Site ${report.site.code}, TAN ${report.id} - $msg")
+            uploadReportsToBfarm(rest)
 
-    pollingQueue.entries(
-      report => report.status == Status.ReportBackedup ||
-        (report.status == Status.Unsubmitted && !report.hasMvhConsent)
-    ).traverse(
-      report =>
-        bfarmConnector.upload(BfarmReport(report))
-          .map {
-            case Right(_) =>
-              log.info(s"SubmissionReport Uploaded: " +
-                s"Site ${report.site.code}, TAN ${report.id}")
-              pollingQueue.replace(report.copy(status = Status.SubmittedToBfarm))
+          case Failure(t: BfarmUnavailableException) =>
+            log.error(s"${t.getMessage} - deferring the upload of ${reports.size} SubmissionReports to the next cycle")
+            Future.unit
 
-            case err @ Left(msg) =>
-              log.error(s"Problem uploading SubmissionReport: " +
-                s"Site ${report.site.code}, TAN ${report.id} - $msg")
-              err
-          }
-          // Recover lest the Future traversal be "short-circuited" into a failed Future 
-          .recover {
-            case t =>
-              log.error(s"Problem uploading SubmissionReport: " +
-                s"Site ${report.site.code}, TAN ${report.id} - ${t.getMessage}")
-              t.getMessage.asLeft
-          }
-    )
-
-  }
+          case Failure(t) =>
+            log.error(s"Problem uploading SubmissionReport: Site ${report.site.code}, TAN ${report.id} - ${t.getMessage}")
+            uploadReportsToBfarm(rest)
+        }
+    }
 
   /**
    * Limits the number of submissions that can be processed simultaneously
