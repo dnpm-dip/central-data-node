@@ -167,7 +167,8 @@ with Logging
           // Schedule token removal after its expiration
           executor.schedule(clearToken, tkn.expires_in - 5, SECONDS)
         case Failure(t) =>
-          log.error("Failed to get BfArM API token",t)
+          // No stack trace: an unreachable BfArM is an expected condition, handled by the caller
+          log.error(s"Failed to get BfArM API token: ${t.getMessage}")
       }
       .transform(identity, new bfarm.BfarmUnavailableException("Failed to get BfArM API token", _))
   }
