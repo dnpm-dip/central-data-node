@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.2](https://github.com/dnpm-dip/central-data-node/compare/v1.3.1...v1.3.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* Adjusted log level of connection problems ([448884c](https://github.com/dnpm-dip/central-data-node/commit/448884cb5f40d422826529fc4e71cace0ade3844))
+* DeletionService now also deletes quarter report file. Also adjusted log level for deletion events. ([a03f0b0](https://github.com/dnpm-dip/central-data-node/commit/a03f0b07ac48078165a4d0ae067ec958811588a1))
+* No full stacktrace for connection timeouts to BfArM API ([2de7357](https://github.com/dnpm-dip/central-data-node/commit/2de73570b19867db02e8ef9a8fc56630168e03ab))
+* reordered execution order in reporting workflow ([cb1bf74](https://github.com/dnpm-dip/central-data-node/commit/cb1bf74fc9bc06eb80be99322d24a50d0ec587be))
+* Upload to Bfarm is skipped if unreachable ([fc079fa](https://github.com/dnpm-dip/central-data-node/commit/fc079faa08f3c97d2f7e57deb2aa0941f5b150ad))
+* Will no longer try to confirm submissions to sites that are known to be unavailable right now ([66f1f18](https://github.com/dnpm-dip/central-data-node/commit/66f1f1866569a2ad958a86c750447ffeec135a87))
+
 ## [1.3.1](https://github.com/dnpm-dip/central-data-node/compare/v1.3.0...v1.3.1) (2026-10-04)
 
 
